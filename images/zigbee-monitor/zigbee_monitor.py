@@ -28,6 +28,15 @@ Design points:
   client is disconnected or the bridge reports itself offline, so a
   dead link trips the watchdog instead of masking it.
 
+Resilience (v0.1.1):
+
+* A circuit breaker pauses ALL outbound pings after consecutive
+  failures instead of retry-storming a sick backend; outstanding
+  check creations are remembered and retried until they succeed.
+* High-volume ``bridge/logging`` topics are filtered before the work
+  queue, and an overflow policy drops the OLDEST queued message so
+  recent presence data survives bursts.
+
 Configuration is environment-driven; see README.md. Only the Python
 standard library plus paho-mqtt are used. Core logic is injectable
 (clock, ping function, notify function) and unit tested without any
@@ -101,6 +110,11 @@ class Config:
         self.sweep_interval = float(_env_get(env, "SWEEP_INTERVAL_SECONDS", "5"))
         self.http_port = int(_env_get(env, "HTTP_PORT", "8080"))
         self.log_level = _env_get(env, "LOG_LEVEL", "INFO").upper()
+        self.breaker_failure_threshold = int(
+            _env_get(env, "BREAKER_FAILURE_THRESHOLD", "5"))
+        self.breaker_open_seconds = float(
+            _env_get(env, "BREAKER_OPEN_SECONDS", "60"))
+        self.work_queue_size = int(_env_get(env, "WORK_QUEUE_SIZE", "5000"))
 
     @property
     def creation_min_interval(self) -> float:
@@ -217,6 +231,62 @@ def flatten_snippet(payload, limit: int = PAYLOAD_SNIPPET_LIMIT) -> str:
 
 def format_body(fields: "list[tuple[str, str]]") -> str:
     return "".join(f"{key}={value}\n" for key, value in fields if value != "")
+
+
+# Ping bodies carry diagnostic context; keep the between-attempts pause
+# short so a transient proxy blip recovers without stalling the worker.
+PING_RETRY_SLEEP_SECONDS = 0.5
+
+# Zigbee2MQTT logger output floods the broker; these subtopics are dropped
+# before the work queue instead of being processed and discarded later.
+NOISE_SUBTOPICS = ("logging", "logger")
+
+
+def is_noise_topic(topic: str, root: str) -> bool:
+    """True for high-volume bridge internals that carry no presence data."""
+    prefix = root + "/bridge/"
+    if not topic.startswith(prefix):
+        return False
+    return topic[len(prefix):] in NOISE_SUBTOPICS
+
+
+class BoundedDropOldestQueue:
+    """FIFO work queue with a bounded size.
+
+    On overflow the OLDEST item is dropped so recent data (fresh device
+    presence) survives message storms. ``get`` behaves like
+    ``queue.Queue.get``: it raises ``queue.Empty`` on timeout.
+    """
+
+    def __init__(self, maxsize: int):
+        self.maxsize = maxsize
+        self.dropped = 0
+        self._q = queue.Queue(maxsize=maxsize)
+
+    def put(self, item) -> None:
+        try:
+            self._q.put_nowait(item)
+            return
+        except queue.Full:
+            pass
+        try:
+            self._q.get_nowait()
+            # Keep the underlying queue's unfinished-tasks accounting
+            # accurate for the evicted item.
+            self._q.task_done()
+        except (queue.Empty, ValueError):  # pragma: no cover - raced away
+            pass
+        self.dropped += 1
+        try:
+            self._q.put_nowait(item)
+        except queue.Full:  # pragma: no cover - pathological race
+            pass
+
+    def get(self, timeout: float = None):
+        return self._q.get(timeout=timeout)
+
+    def task_done(self) -> None:
+        self._q.task_done()
 
 
 # --------------------------------------------------------------------------
@@ -339,7 +409,7 @@ def http_ping(url: str, body: str, timeout: float = 10.0,
             LOG.warning("ping %s failed: %s (attempt %d)", url, exc, attempt)
             if attempt == 2:
                 return False
-        sleep_fn(2.0)
+        sleep_fn(PING_RETRY_SLEEP_SECONDS)
     return False
 
 
@@ -387,7 +457,10 @@ class MonitorService:
         self.connected = False
         self.bridge_state = None
         self.pending = {}          # name -> bookkeeping dict
+        self.unprovisioned = {}    # slug -> {"body", "info", "announce", "source"}
         self.notified = set()      # lowercased names already announced
+        self.consecutive_failures = 0
+        self.breaker_open_until = None   # monotonic-clock deadline or None
         self.counters = {
             "messages_seen": 0,
             "messages_matched": 0,
@@ -396,6 +469,8 @@ class MonitorService:
             "rate_limited_drops": 0,
             "groups_ignored": 0,
             "unprovisioned": 0,
+            "breaker_skips": 0,
+            "noise_dropped": 0,
         }
         self.last_message_at = None
         self.last_watchdog_ping_at = None
@@ -406,15 +481,46 @@ class MonitorService:
     # -- helpers -----------------------------------------------------------
 
     def _ping(self, slug: str, body: str, creation: bool = False) -> bool:
+        """Send one ping through the circuit breaker.
+
+        While the breaker is open every ping path (device messages,
+        provision retries, watchdog) is skipped at zero cost instead of
+        blocking the worker in network retries. Once the open window
+        expires, the next call acts as a half-open probe: success closes
+        the breaker, failure re-opens it.
+        """
+        now = self.clock()
+        with self._lock:
+            if self.breaker_open_until is not None:
+                if now < self.breaker_open_until:
+                    self.counters["breaker_skips"] += 1
+                    LOG.debug("circuit breaker open for another %.0fs; skipping %s",
+                              self.breaker_open_until - now, slug)
+                    return False
+                self.breaker_open_until = None  # half-open: allow one probe
         url = f"{self.config.ping_base}/{slug}"
         ok = self.ping_fn(url, body)
         with self._lock:
             if ok:
                 self.counters["pings_sent"] += 1
                 self.last_error = None
+                if self.consecutive_failures:
+                    LOG.info("circuit breaker closed; %s accepted again", slug)
+                self.consecutive_failures = 0
             else:
                 self.counters["pings_failed"] += 1
+                self.consecutive_failures += 1
                 self.last_error = url
+                threshold = self.config.breaker_failure_threshold
+                if (threshold > 0 and self.consecutive_failures >= threshold
+                        and self.breaker_open_until is None):
+                    self.breaker_open_until = (
+                        now + self.config.breaker_open_seconds)
+                    LOG.warning(
+                        "circuit breaker opened after %d consecutive failures; "
+                        "pausing all pings for %.0fs",
+                        self.consecutive_failures,
+                        self.config.breaker_open_seconds)
         if creation:
             self.creation_gate.wait_then_touch()
         return ok
@@ -517,10 +623,14 @@ class MonitorService:
             entry = self.pending.get(name)
             if entry is None:
                 entry = {"first_seen": self.clock(), "last_seen": self.clock(),
-                         "count": 0, "provisioned": False}
+                         "count": 0, "handed_off": False}
                 self.pending[name] = entry
             entry["last_seen"] = self.clock()
             entry["count"] += 1
+
+    def record_noise_drop(self) -> None:
+        with self._lock:
+            self.counters["noise_dropped"] += 1
 
     def _apply_devices(self, devices) -> None:
         created, removed = self.registry.apply_devices(devices)
@@ -540,9 +650,27 @@ class MonitorService:
             self._provision(info, "inventory-delta", announce=True)
 
     def _provision(self, info: dict, source: str, announce: bool) -> None:
-        self._ping(info["slug"], self._creation_body(info, source), creation=True)
-        if announce:
-            self._announce(info, source)
+        """Register a check creation and attempt it immediately.
+
+        A failed attempt stays registered; ``tick`` retries it on every
+        sweep until it succeeds, so a backend outage can never leave the
+        inventory partially populated. Announcements for announced
+        creations fire only once the check truly exists.
+        """
+        entry = {"body": self._creation_body(info, source), "info": info,
+                 "announce": announce, "source": source}
+        with self._lock:
+            self.unprovisioned[info["slug"]] = entry
+        self._attempt_provision(info["slug"], entry)
+
+    def _attempt_provision(self, slug: str, entry: dict) -> bool:
+        if not self._ping(slug, entry["body"], creation=True):
+            return False
+        with self._lock:
+            self.unprovisioned.pop(slug, None)
+        if entry["announce"] and entry["info"]:
+            self._announce(entry["info"], entry["source"])
+        return True
 
     @staticmethod
     def _creation_body(info: dict, source: str) -> str:
@@ -560,26 +688,45 @@ class MonitorService:
     # -- periodic maintenance --------------------------------------------------
 
     def tick(self) -> None:
-        """One maintenance pass: expire pending names, run the watchdog."""
+        """One maintenance pass.
+
+        Hands grace-expired unknown names over to the provision manager,
+        prunes provisions whose device left the inventory, retries every
+        outstanding provision, then runs the watchdog.
+        """
         now = self.clock()
         grace = self.config.unknown_grace_seconds
         with self._lock:
-            due = [(name, entry) for name, entry in self.pending.items()
-                   if not entry["provisioned"] and now - entry["first_seen"] >= grace]
-        for name, entry in due:
-            entry["provisioned"] = True
-            body = format_body([
-                ("event", "check-created-unconfirmed"),
-                ("device", name),
-                ("note", "seen on MQTT but absent from bridge/devices; "
-                        "verify this is a real device"),
-                ("messages", str(entry["count"])),
-            ])
-            LOG.info("provisioning unconfirmed name %s (%d messages seen)",
-                     name, entry["count"])
-            self._ping(slugify(name) or "unnamed", body, creation=True)
-            with self._lock:
+            for name, entry in self.pending.items():
+                if entry.get("handed_off") or now - entry["first_seen"] < grace:
+                    continue
+                entry["handed_off"] = True
+                slug = slugify(name) or "unnamed"
+                body = format_body([
+                    ("event", "check-created-unconfirmed"),
+                    ("device", name),
+                    ("note", "seen on MQTT but absent from bridge/devices; "
+                            "verify this is a real device"),
+                    ("messages", str(entry["count"])),
+                ])
+                LOG.info("provisioning unconfirmed name %s (%d messages seen)",
+                         name, entry["count"])
+                self.unprovisioned[slug] = {"body": body, "info": None,
+                                            "announce": False, "source": ""}
                 self.counters["unprovisioned"] += 1
+            # A device that left the inventory before its first successful
+            # creation ping no longer needs one.
+            if self.registry.populated:
+                known = {i["friendly_name"]
+                         for i in self.registry.devices.values()}
+                stale = [slug for slug, e in self.unprovisioned.items()
+                         if e["info"]
+                         and e["info"]["friendly_name"] not in known]
+                for slug in stale:
+                    del self.unprovisioned[slug]
+            items = list(self.unprovisioned.items())
+        for slug, entry in items:
+            self._attempt_provision(slug, entry)
 
         self._watchdog(now)
 
@@ -628,6 +775,8 @@ class MonitorService:
                 "devices_known": len(self.registry.devices),
                 "groups_known": len(self.registry.groups),
                 "pending_unconfirmed": len(self.pending),
+                "provisions_pending": len(self.unprovisioned),
+                "breaker_open": self.breaker_open_until is not None,
                 "last_message_age_seconds": age,
                 "last_watchdog_ping_age_seconds": watchdog_age,
                 "last_error": self.last_error,
@@ -692,7 +841,8 @@ class MqttAdapter:
     def __init__(self, config: Config, service: MonitorService):
         self.config = config
         self.service = service
-        self.work_queue = queue.Queue(maxsize=2000)
+        self.work_queue = BoundedDropOldestQueue(config.work_queue_size)
+        self._noise_logged = False
         self._stop_worker = threading.Event()
         self._worker = None
         client_id = f"zigbee-monitor-{os.getpid()}-{int(time.time())}"
@@ -722,10 +872,15 @@ class MqttAdapter:
         self.service.set_connected(False)
 
     def _on_message(self, client, userdata, msg):
-        try:
-            self.work_queue.put_nowait((msg.topic, msg.payload))
-        except queue.Full:
-            LOG.warning("work queue full; dropping message on %s", msg.topic)
+        if is_noise_topic(msg.topic, self.config.topic_root):
+            self.service.record_noise_drop()
+            if not self._noise_logged:
+                self._noise_logged = True
+                LOG.info("filtering high-volume bridge logging topics "
+                         "(%s/bridge/%s) from the work queue",
+                         self.config.topic_root, "/".join(NOISE_SUBTOPICS))
+            return
+        self.work_queue.put((msg.topic, msg.payload))
 
     def _worker_loop(self) -> None:
         while not self._stop_worker.is_set():
