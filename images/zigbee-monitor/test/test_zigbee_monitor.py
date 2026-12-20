@@ -6,22 +6,27 @@ no paho, no real clocks. Run from the image directory:
 
 import json
 import os
+import queue
 import sys
 import threading
 import unittest
+import urllib.error
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from zigbee_monitor import (  # noqa: E402
+    BoundedDropOldestQueue,
     Config,
     DeviceRegistry,
     MinIntervalGate,
     MonitorService,
     SpacingGate,
     HealthServer,
+    PING_RETRY_SLEEP_SECONDS,
     flatten_snippet,
     format_body,
+    is_noise_topic,
     parse_bridge_state,
     parse_device_list,
     parse_group_names,
@@ -497,6 +502,244 @@ class TestConfig(unittest.TestCase):
     def test_creation_throttle_interval(self):
         self.assertEqual(Config(env={"CREATION_THROTTLE_PER_SECOND": "2"}).creation_min_interval, 0.5)
         self.assertEqual(Config(env={"CREATION_THROTTLE_PER_SECOND": "0"}).creation_min_interval, 0.0)
+
+    def test_breaker_and_queue_defaults(self):
+        config = Config(env={})
+        self.assertEqual(config.breaker_failure_threshold, 5)
+        self.assertEqual(config.breaker_open_seconds, 60)
+        self.assertEqual(config.work_queue_size, 5000)
+
+
+# ---------------------------------------------------------------------------
+# v0.1.1 resilience: noise filter, bounded queue, circuit breaker, retries
+# ---------------------------------------------------------------------------
+
+class ControllablePing:
+    """ping_fn stand-in whose success flips on command."""
+
+    def __init__(self, succeeding=True):
+        self.calls = []
+        self.succeeding = succeeding
+
+    def __call__(self, url, body):
+        self.calls.append(url)
+        return self.succeeding
+
+
+def make_failing_service(threshold=2, open_seconds=60, **extra):
+    clock = FakeClock()
+    ping = ControllablePing(succeeding=False)
+    notes = []
+    service = MonitorService(
+        make_config(BREAKER_FAILURE_THRESHOLD=str(threshold),
+                    BREAKER_OPEN_SECONDS=str(open_seconds), **extra),
+        clock=clock,
+        wall_time=lambda: FIXED_WALL,
+        ping_fn=ping,
+        notify_fn=lambda text: notes.append(text),
+        sleep_fn=lambda _s: None,
+    )
+    return service, clock, ping, notes
+
+
+class TestNoiseTopic(unittest.TestCase):
+    def test_filters_bridge_logging(self):
+        root = "zigbee2mqtt"
+        self.assertTrue(is_noise_topic(f"{root}/bridge/logging", root))
+        self.assertTrue(is_noise_topic(f"{root}/bridge/logger", root))
+
+    def test_keeps_everything_else(self):
+        root = "zigbee2mqtt"
+        for topic in (f"{root}/bridge/state", f"{root}/bridge/devices",
+                      f"{root}/bridge/groups", f"{root}/Kitchen Light",
+                      "other-root/bridge/logging"):
+            self.assertFalse(is_noise_topic(topic, root), topic)
+
+
+class TestBoundedDropOldestQueue(unittest.TestCase):
+    def test_drops_oldest_on_overflow(self):
+        q = BoundedDropOldestQueue(2)
+        q.put("a")
+        q.put("b")
+        q.put("c")
+        self.assertEqual(q.dropped, 1)
+        self.assertEqual(q.get(timeout=0.1), "b")
+        self.assertEqual(q.get(timeout=0.1), "c")
+        with self.assertRaises(queue.Empty):
+            q.get(timeout=0.1)
+
+    def test_under_capacity_preserves_order(self):
+        q = BoundedDropOldestQueue(10)
+        for i in range(5):
+            q.put(i)
+        self.assertEqual(q.dropped, 0)
+        self.assertEqual([q.get(timeout=0.1) for _ in range(5)], [0, 1, 2, 3, 4])
+
+
+class TestCircuitBreaker(unittest.TestCase):
+    def test_opens_after_threshold_then_skips_without_network(self):
+        service, clock, ping, _notes = make_failing_service(threshold=2)
+        # Initial population of two devices = two failures -> breaker open.
+        service.process_message(f"{ROOT}/bridge/devices",
+                                devices_payload([DEVICE_A, DEVICE_B]))
+        self.assertEqual(len(ping.calls), 2)
+        self.assertTrue(service.snapshot()["breaker_open"])
+        service.process_message(f"{ROOT}/Kitchen Overhead Lights", b'{"state":"ON"}')
+        service.tick()
+        self.assertEqual(len(ping.calls), 2)  # nothing reached the network
+        self.assertGreaterEqual(service.counters["breaker_skips"], 2)
+
+    def test_half_open_probe_closes_on_success(self):
+        service, clock, ping, _notes = make_failing_service(threshold=2,
+                                                            open_seconds=60)
+        service.process_message(f"{ROOT}/bridge/devices", devices_payload([DEVICE_A]))
+        service.process_message(f"{ROOT}/bridge/devices",
+                                devices_payload([DEVICE_A, DEVICE_B]))
+        opened_calls = len(ping.calls)
+        clock.advance(61)
+        ping.succeeding = True
+        service.process_message(f"{ROOT}/Kitchen Overhead Lights", b'{"state":"ON"}')
+        self.assertEqual(len(ping.calls), opened_calls + 1)  # exactly one probe
+        self.assertFalse(service.snapshot()["breaker_open"])
+        clock.advance(15)
+        service.process_message(f"{ROOT}/Kitchen Overhead Lights/linkquality",
+                                b'{"linkquality":9}')
+        self.assertEqual(len(ping.calls), opened_calls + 2)
+        clock.advance(15)
+        service.process_message(f"{ROOT}/Kitchen Overhead Lights", b'{"state":"OFF"}')
+        self.assertEqual(len(ping.calls), opened_calls + 3)  # traffic flows again
+
+    def test_failed_probe_reopens(self):
+        service, clock, ping, _notes = make_failing_service(threshold=2,
+                                                            open_seconds=30)
+        service.process_message(f"{ROOT}/bridge/devices",
+                                devices_payload([DEVICE_A, DEVICE_B]))
+        calls_when_open = len(ping.calls)
+        clock.advance(31)
+        service.tick()  # probe fails; breaker re-opens
+        self.assertEqual(len(ping.calls), calls_when_open + 1)
+        self.assertTrue(service.snapshot()["breaker_open"])
+        before = len(ping.calls)
+        service.tick()  # still open: skipped
+        self.assertEqual(len(ping.calls), before)
+
+    def test_watchdog_respects_breaker(self):
+        service, clock, ping, _notes = make_failing_service(threshold=1,
+                                                            open_seconds=60)
+        service.set_connected(True)
+        service.process_message(f"{ROOT}/bridge/state", b'{"state":"online"}')
+        service.tick()  # watchdog probe fails -> breaker opens
+        self.assertTrue(service.snapshot()["breaker_open"])
+        calls = len(ping.calls)
+        clock.advance(300)
+        service.tick()  # inside open window? no: 300 > 60 -> probe allowed
+        self.assertEqual(len(ping.calls), calls + 1)
+        # fail again -> re-open; immediate tick must skip
+        clock.advance(61)
+        service.tick()
+        self.assertEqual(len(ping.calls), calls + 2)
+        calls2 = len(ping.calls)
+        service.tick()
+        self.assertEqual(len(ping.calls), calls2)
+
+
+class TestProvisionRetry(unittest.TestCase):
+    def test_delta_announcement_deferred_until_provision_succeeds(self):
+        service, clock, ping, notes = make_failing_service(threshold=100)
+        ping.succeeding = True
+        service.process_message(f"{ROOT}/bridge/devices", devices_payload([DEVICE_A]))
+        # Device appears while Healthchecks is unreachable.
+        ping.succeeding = False
+        service.process_message(f"{ROOT}/bridge/devices",
+                                devices_payload([DEVICE_A, DEVICE_B]))
+        self.assertEqual(notes, [])  # not announced: check does not exist yet
+        self.assertEqual(service.snapshot()["provisions_pending"], 1)
+        # Recovery: next tick provisions and announces once.
+        ping.succeeding = True
+        service.tick()
+        self.assertEqual(service.snapshot()["provisions_pending"], 0)
+        self.assertEqual(len(notes), 1)
+        self.assertIn("Office Environment Sensor", notes[0])
+        service.tick()
+        self.assertEqual(len(notes), 1)  # no duplicate announcement
+
+    def test_stale_provision_pruned_when_device_gone(self):
+        service, clock, ping, notes = make_failing_service(threshold=100)
+        ping.succeeding = True
+        service.process_message(f"{ROOT}/bridge/devices", devices_payload([DEVICE_A]))
+        ping.succeeding = False
+        service.process_message(f"{ROOT}/bridge/devices",
+                                devices_payload([DEVICE_A, DEVICE_B]))
+        self.assertEqual(service.snapshot()["provisions_pending"], 1)
+        # Device B leaves the inventory before ever being provisioned.
+        ping.succeeding = True
+        service.process_message(f"{ROOT}/bridge/devices", devices_payload([DEVICE_A]))
+        service.tick()
+        self.assertEqual(service.snapshot()["provisions_pending"], 0)
+        self.assertEqual(notes, [])
+
+
+class TestHttpPingRetry(unittest.TestCase):
+    def setUp(self):
+        import zigbee_monitor as zm
+        self.zm = zm
+        self._orig_urlopen = zm.urlopen
+
+    def tearDown(self):
+        self.zm.urlopen = self._orig_urlopen
+
+    def _run(self, exc_sequence):
+        calls = {"n": 0}
+        sleeps = []
+
+        class FakeOk:
+            def __enter__(self_inner):
+                return self_inner
+
+            def __exit__(self_inner, *args):
+                return False
+
+            def read(self_inner):
+                return b""
+
+        def fake_urlopen(request, timeout=None):
+            idx = calls["n"]
+            calls["n"] += 1
+            outcome = exc_sequence[min(idx, len(exc_sequence) - 1)]
+            if outcome is None:
+                return FakeOk()
+            raise outcome
+
+        self.zm.urlopen = fake_urlopen
+        ok = self.zm.http_ping("http://example.invalid/ping/x", "body",
+                               sleep_fn=sleeps.append)
+        return ok, calls["n"], sleeps
+
+    def _http_error(self, code):
+        return urllib.error.HTTPError("http://x", code, "err", {}, None)
+
+    def test_success_single_call(self):
+        ok, n, sleeps = self._run([None])
+        self.assertTrue(ok)
+        self.assertEqual(n, 1)
+        self.assertEqual(sleeps, [])
+
+    def test_5xx_retries_once_with_short_sleep(self):
+        ok, n, sleeps = self._run([self._http_error(500), self._http_error(500)])
+        self.assertFalse(ok)
+        self.assertEqual(n, 2)
+        self.assertEqual(sleeps, [PING_RETRY_SLEEP_SECONDS])
+
+    def test_5xx_then_success(self):
+        ok, n, sleeps = self._run([self._http_error(502), None])
+        self.assertTrue(ok)
+        self.assertEqual(n, 2)
+
+    def test_4xx_never_retries(self):
+        ok, n, sleeps = self._run([self._http_error(404)])
+        self.assertFalse(ok)
+        self.assertEqual(n, 1)
+        self.assertEqual(sleeps, [])
 
 
 if __name__ == "__main__":

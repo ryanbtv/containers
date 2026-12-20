@@ -72,6 +72,30 @@ service deliberately stops pinging, so the watchdog trips instead of
 masking the outage. Tighten the watchdog check's timeout well below the
 heartbeat interval after first deployment.
 
+### Resilience (since 0.1.1)
+
+* **Circuit breaker** — after `BREAKER_FAILURE_THRESHOLD` consecutive
+  ping failures (default 5), ALL outbound pings pause for
+  `BREAKER_OPEN_SECONDS` (default 60 s) instead of blocking the worker in
+  network retries. When the window expires, the next ping acts as a
+  half-open probe: success closes the breaker, failure re-opens it. The
+  watchdog obeys the breaker too — an unreachable Healthchecks stops
+  generating traffic rather than hammering it.
+* **Provision retries** — check creations that fail (initial population
+  interrupted by an outage, new device added while Healthchecks is down)
+  stay registered and are retried every sweep until they succeed.
+  Announcements fire only once the check truly exists. Creations whose
+  device leaves the inventory first are pruned automatically.
+* **Noise filtering** — `<root>/bridge/logging` and `<root>/bridge/logger`
+  messages are dropped before the work queue; they carry no presence data
+  and dominated the incident queue overflow. Counted in
+  `counters.noise_dropped`.
+* **Bounded work queue** — fixed size (`WORK_QUEUE_SIZE`, default 5000);
+  on overflow the OLDEST message is dropped so recent presence data
+  survives storms.
+* **Shorter retry pause** — between-attempts sleep reduced from 2 s to
+  0.5 s.
+
 ### Restarts
 
 On restart the service re-reads the retained inventory and re-pings every
@@ -114,6 +138,9 @@ manifests.
 | `DEVICE_PING_MIN_INTERVAL_SECONDS` | `15` | Per-device ping floor |
 | `UNKNOWN_NAME_GRACE_SECONDS` | `30` | Buffer before provisioning unknown names |
 | `SWEEP_INTERVAL_SECONDS` | `5` | Maintenance loop period |
+| `BREAKER_FAILURE_THRESHOLD` | `5` | Consecutive failures before pings pause |
+| `BREAKER_OPEN_SECONDS` | `60` | Pause duration once the breaker opens |
+| `WORK_QUEUE_SIZE` | `5000` | Bounded work queue (oldest dropped on overflow) |
 | `HTTP_PORT` | `8080` | Health endpoint port |
 | `LOG_LEVEL` | `INFO` | Standard log level |
 
@@ -133,6 +160,8 @@ liveness/readiness probes:
   "devices_known": 112,
   "groups_known": 9,
   "pending_unconfirmed": 0,
+  "provisions_pending": 0,
+  "breaker_open": false,
   "last_message_age_seconds": 3.2,
   "last_watchdog_ping_age_seconds": 41.0,
   "last_error": null,
